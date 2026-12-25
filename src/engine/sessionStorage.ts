@@ -177,14 +177,14 @@ export function loadPlayerSession(): SavedPlayerSession | null {
   }
 }
 
-export function clearPlayerSession(): void {
+export function clearPlayerSession(force = false): void {
   try {
     sessionStorage.removeItem(TAB_PLAYER_SESSION_KEY);
   } catch {
     // ignore
   }
   try {
-    if (!isClaimedByAnotherLiveTab('player_session')) {
+    if (force || !isClaimedByAnotherLiveTab('player_session')) {
       localStorage.removeItem(PLAYER_SESSION_KEY);
     }
     releaseLiveClaim('player_session');
@@ -245,7 +245,7 @@ export function loadHostSession(): SavedHostSession | null {
       return null;
     }
     if (Date.now() - parsed.savedAt > MAX_SESSION_AGE_MS) {
-      clearHostSession();
+      clearHostSession(true);
       return null;
     }
     return parsed;
@@ -254,14 +254,14 @@ export function loadHostSession(): SavedHostSession | null {
   }
 }
 
-export function clearHostSession(): void {
+export function clearHostSession(force = false): void {
   try {
     sessionStorage.removeItem(TAB_HOST_SESSION_KEY);
   } catch {
     // ignore
   }
   try {
-    if (!isClaimedByAnotherLiveTab('host_session')) {
+    if (force || !isClaimedByAnotherLiveTab('host_session')) {
       localStorage.removeItem(HOST_SESSION_KEY);
     }
     releaseLiveClaim('host_session');

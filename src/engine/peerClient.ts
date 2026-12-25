@@ -1,7 +1,7 @@
 import Peer, { DataConnection } from 'peerjs';
 import { ClientMessage, ClientStateSnapshot, HostMessage } from '../types/game';
 import { roomCodeToPeerId } from './gameEngine';
-import { PEER_JS_OPTIONS } from './iceConfig';
+import { buildPeerJsOptions } from './iceConfig';
 import {
   acquirePlayerIdForRoom,
   releaseLiveClaim,
@@ -14,6 +14,7 @@ export type ClientConnectionStatus =
   | 'reconnecting'
   | 'rejected'
   | 'kicked'
+  | 'room_closed'
   | 'error';
 
 export interface ClientControllerCallbacks {
@@ -36,6 +37,7 @@ export class PeerClientController {
   private lastHostActivityAt = 0;
   private hasReceivedWelcome = false;
   private reconnectAttempts = 0;
+  private forceRelay = false;
   private terminalDisconnect = false;
   private destroyed = false;
 
@@ -49,7 +51,7 @@ export class PeerClientController {
   private handleNetworkWake = (): void => {
     if (this.destroyed || this.terminalDisconnect) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    const stale = this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 12000;
+    const stale = this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 14000;
     if (!this.conn || !this.conn.open || stale) {
       this.reconnectNow();
     } else {
@@ -69,6 +71,25 @@ export class PeerClientController {
   public connect(): void {
     this.destroyed = false;
     this.terminalDisconnect = false;
+
+    // Early guard for restricted in-app webviews or non-HTTPS mobile links
+    if (typeof window !== 'undefined') {
+      if (typeof window.RTCPeerConnection === 'undefined') {
+        this.callbacks.onStatusChange(
+          'error',
+          'WebRTC is disabled in this browser. Open this link directly in Safari or Chrome.'
+        );
+        return;
+      }
+      if (!window.isSecureContext && window.location.hostname !== 'localhost') {
+        this.callbacks.onStatusChange(
+          'error',
+          'Mobile browsers require HTTPS for P2P play. Open the https:// link instead.'
+        );
+        return;
+      }
+    }
+
     touchLiveClaim(`pid_${this.playerId}`);
     touchLiveClaim('player_session');
 
@@ -102,24 +123,26 @@ export class PeerClientController {
       this.peer = null;
     }
 
-    const peer = new Peer(PEER_JS_OPTIONS);
+    const useRelay = this.forceRelay || this.reconnectAttempts % 2 === 1;
+    const peer = new Peer(buildPeerJsOptions(useRelay));
     this.peer = peer;
 
-    // Watchdog in case signaling server takes too long to return peer open
     this.clearDialTimers();
     this.dialTimeoutTimer = setTimeout(() => {
       if (!this.destroyed && !this.terminalDisconnect && (!this.conn || !this.conn.open)) {
         this.callbacks.onStatusChange(
           'reconnecting',
-          'Connection timed out over network. Retrying P2P tunnel...'
+          useRelay
+            ? 'Relay server timed out. Retrying direct P2P...'
+            : 'Direct P2P timed out. Switching to mobile relay (port 443)...'
         );
         this.scheduleReconnect();
       }
-    }, 10000);
+    }, 16000);
 
     peer.on('open', () => {
       if (this.destroyed || this.terminalDisconnect) return;
-      this.dialHost();
+      this.dialHost(useRelay);
     });
 
     peer.on('error', (err) => {
@@ -127,16 +150,18 @@ export class PeerClientController {
       if (err.type === 'peer-unavailable') {
         this.callbacks.onStatusChange(
           this.reconnectAttempts === 0 ? 'error' : 'reconnecting',
-          `Room ${this.roomCode} not reachable yet. Confirm the host screen is open—retrying...`
+          `Room ${this.roomCode} not found on PeerJS Cloud. Confirm the host screen is open—retrying...`
         );
         this.scheduleReconnect();
         return;
       }
-      // If DataChannel is already open and healthy, ignore minor signaling hiccups
-      if (this.conn && this.conn.open && Date.now() - this.lastHostActivityAt < 12000) {
+      if (this.conn && this.conn.open && Date.now() - this.lastHostActivityAt < 14000) {
         return;
       }
-      this.callbacks.onStatusChange('reconnecting', 'Connection interrupted. Retrying...');
+      this.callbacks.onStatusChange(
+        'reconnecting',
+        `Network notice (${err.type}). Retrying connection...`
+      );
       this.scheduleReconnect();
     });
 
@@ -148,12 +173,17 @@ export class PeerClientController {
     });
   }
 
-  private dialHost(): void {
+  private dialHost(usingRelay: boolean): void {
     if (!this.peer || this.destroyed || this.terminalDisconnect) return;
 
     this.clearDialTimers();
     this.hasReceivedWelcome = false;
-    this.callbacks.onStatusChange('connecting', `Opening P2P channel to room ${this.roomCode}...`);
+    this.callbacks.onStatusChange(
+      'connecting',
+      usingRelay
+        ? `Connecting to room ${this.roomCode} via mobile relay...`
+        : `Negotiating P2P channel to room ${this.roomCode}...`
+    );
 
     const hostPeerId = roomCodeToPeerId(this.roomCode);
     const conn = this.peer.connect(hostPeerId, {
@@ -162,28 +192,39 @@ export class PeerClientController {
     });
     this.conn = conn;
 
-    // Watchdog if ICE negotiation stalls on strict mobile NAT / Wi-Fi
+    // Give mobile Safari / cellular networks up to 18s to finish STUN/TURN ICE negotiation
     this.dialTimeoutTimer = setTimeout(() => {
       if (!this.destroyed && !this.terminalDisconnect && (!conn.open || !this.hasReceivedWelcome)) {
         this.callbacks.onStatusChange(
           'reconnecting',
-          'P2P handshake took too long. Switching relay & retrying...'
+          usingRelay
+            ? 'Relay handshake timed out. Retrying direct connection...'
+            : 'Mobile network blocked direct P2P. Trying relay mode...'
         );
         this.scheduleReconnect();
       }
-    }, 9500);
+    }, 18000);
 
-    const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
-    if (pc) {
-      pc.addEventListener('iceconnectionstatechange', () => {
-        if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
-        if (pc.iceConnectionState === 'failed') {
-          this.stopHeartbeat();
-          this.callbacks.onStatusChange('reconnecting', 'Network path dropped. Reconnecting...');
-          this.scheduleReconnect();
-        }
-      });
-    }
+    conn.on('iceStateChanged', (iceState) => {
+      if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
+      if (iceState === 'checking' && !this.hasReceivedWelcome) {
+        this.callbacks.onStatusChange(
+          'connecting',
+          usingRelay
+            ? `Room ${this.roomCode} found · Securing relay tunnel...`
+            : `Room ${this.roomCode} found · Securing P2P tunnel...`
+        );
+      } else if (iceState === 'failed') {
+        this.stopHeartbeat();
+        this.callbacks.onStatusChange(
+          'reconnecting',
+          usingRelay
+            ? 'Relay tunnel failed. Retrying...'
+            : 'Direct P2P blocked by mobile network. Switching to relay...'
+        );
+        this.scheduleReconnect();
+      }
+    });
 
     conn.on('open', () => {
       if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
@@ -192,7 +233,6 @@ export class PeerClientController {
       this.sendJoinHandshake();
       this.startHeartbeat();
 
-      // If initial STATE_SYNC doesn't arrive within 3.5s, re-send JOIN once
       this.joinRetryTimer = setTimeout(() => {
         if (!this.destroyed && this.conn === conn && conn.open && !this.hasReceivedWelcome) {
           this.sendJoinHandshake();
@@ -220,6 +260,10 @@ export class PeerClientController {
         this.terminalDisconnect = true;
         this.stopTimers();
         this.callbacks.onStatusChange('kicked', msg.reason);
+      } else if (msg.type === 'ROOM_CLOSED') {
+        this.terminalDisconnect = true;
+        this.stopTimers();
+        this.callbacks.onStatusChange('room_closed', msg.reason);
       }
     });
 
@@ -256,8 +300,7 @@ export class PeerClientController {
         return;
       }
 
-      // Detect half-open WebRTC channels (common when mobile Safari/Chrome sleeps a tab)
-      if (this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 13000) {
+      if (this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 15000) {
         this.callbacks.onStatusChange('reconnecting', 'Signal went quiet. Reconnecting...');
         this.reconnectNow();
         return;
@@ -268,7 +311,7 @@ export class PeerClientController {
         playerId: this.playerId,
         sentAt: Date.now(),
       });
-    }, 4000);
+    }, 4500);
   }
 
   private stopHeartbeat(): void {
@@ -293,7 +336,7 @@ export class PeerClientController {
     if (this.destroyed || this.terminalDisconnect || this.reconnectTimer) return;
     this.clearDialTimers();
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(5500, 1400 + this.reconnectAttempts * 800);
+    const delayMs = Math.min(5500, 1400 + this.reconnectAttempts * 700);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.destroyed || this.terminalDisconnect) return;
@@ -334,11 +377,17 @@ export class PeerClientController {
     }
   }
 
-  public reconnectNow(): void {
+  public reconnectNow(forceRelay?: boolean): void {
     if (this.destroyed || this.terminalDisconnect) return;
+    if (typeof forceRelay === 'boolean') {
+      this.forceRelay = forceRelay;
+    }
     this.stopTimers();
     this.reconnectAttempts = 0;
-    this.callbacks.onStatusChange('reconnecting', 'Reconnecting to host...');
+    this.callbacks.onStatusChange(
+      'reconnecting',
+      this.forceRelay ? 'Connecting via mobile relay (port 443)...' : 'Reconnecting to host...'
+    );
     this.openPeer();
   }
 

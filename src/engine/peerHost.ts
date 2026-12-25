@@ -9,7 +9,7 @@ import {
   SpeedPreset,
 } from '../types/game';
 import { audioNarrator } from './audioNarrator';
-import { PEER_JS_OPTIONS } from './iceConfig';
+import { buildPeerJsOptions } from './iceConfig';
 import {
   SavedHostSession,
   releaseLiveClaim,
@@ -63,6 +63,7 @@ export class PeerHostController {
   private retryOpenTimer: ReturnType<typeof setTimeout> | null = null;
   private callbacks: HostControllerCallbacks;
   private initRetries = 0;
+  private isClosing = false;
   private destroyed = false;
 
   constructor(callbacks: HostControllerCallbacks, restored?: SavedHostSession | null) {
@@ -161,7 +162,7 @@ export class PeerHostController {
     const peerId = roomCodeToPeerId(this.state.roomCode);
     this.state.peerId = peerId;
 
-    const peer = new Peer(peerId, PEER_JS_OPTIONS);
+    const peer = new Peer(peerId, buildPeerJsOptions(false));
     this.peer = peer;
 
     peer.on('open', () => {
@@ -234,6 +235,7 @@ export class PeerHostController {
   }
 
   private detachConnection(conn: DataConnection): void {
+    if (this.destroyed || this.isClosing) return;
     const playerId = this.connToPlayerId.get(conn);
     if (!playerId) return;
     this.connToPlayerId.delete(conn);
@@ -260,15 +262,11 @@ export class PeerHostController {
       this.detachConnection(conn);
     });
 
-    // Monitor underlying WebRTC ICE state to detect abrupt mobile/NAT drops immediately
-    const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
-    if (pc) {
-      pc.addEventListener('iceconnectionstatechange', () => {
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
-          this.detachConnection(conn);
-        }
-      });
-    }
+    conn.on('iceStateChanged', (iceState) => {
+      if (iceState === 'failed' || iceState === 'closed') {
+        this.detachConnection(conn);
+      }
+    });
   }
 
   private sendToConnection(conn: DataConnection, payload: HostMessage): void {
@@ -438,6 +436,7 @@ export class PeerHostController {
   }
 
   private emitState(): void {
+    if (this.destroyed || this.isClosing) return;
     saveHostSession(this.hostPlayerId, this.state);
 
     for (const [playerId, conn] of this.connections.entries()) {
@@ -588,7 +587,37 @@ export class PeerHostController {
     this.emitState();
   }
 
+  /**
+   * Explicitly closes the room, notifies all connected players immediately so they
+   * exit instead of trying to reconnect, and tears down PeerJS cleanly after flush.
+   */
+  public closeRoom(reason = 'The host closed the room.'): void {
+    if (this.isClosing || this.destroyed) return;
+    this.isClosing = true;
+    this.stopLoops();
+    if (this.claimTimer) {
+      clearInterval(this.claimTimer);
+      this.claimTimer = null;
+    }
+    releaseLiveClaim('host_session');
+
+    for (const conn of this.connections.values()) {
+      if (conn.open) {
+        try {
+          conn.send({ type: 'ROOM_CLOSED', reason } satisfies HostMessage);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    setTimeout(() => {
+      this.destroy();
+    }, 200);
+  }
+
   public destroy(): void {
+    this.isClosing = true;
     this.destroyed = true;
     this.stopLoops();
     if (this.claimTimer) {

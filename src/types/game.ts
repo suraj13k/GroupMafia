@@ -229,7 +229,8 @@ export type HostMessage =
   | { type: 'STATE_SYNC'; snapshot: ClientStateSnapshot }
   | { type: 'PONG'; sentAt: number }
   | { type: 'JOIN_REJECTED'; reason: string }
-  | { type: 'KICKED'; reason: string };
+  | { type: 'KICKED'; reason: string }
+  | { type: 'ROOM_CLOSED'; reason: string };
 
 const assetPath = (relativePath: string): string =>
   `${import.meta.env.BASE_URL}${relativePath.replace(/^\/+/, '')}`;

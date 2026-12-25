@@ -216,7 +216,7 @@ export function TitleScreen({
                     placeholder="e.g. Clara, Vincent, Sam"
                     value={playerName}
                     onChange={(e) => setPlayerName(e.target.value)}
-                    className="w-full rounded-lg bg-[#0E0C10] border border-[#C9A66B]/30 px-3.5 py-2.5 text-sm text-[#F3ECE0] placeholder:text-[#6F665D] focus:outline-none focus:border-[#C9A66B] focus:ring-1 focus:ring-[#C9A66B]"
+                    className="w-full rounded-lg bg-[#0E0C10] border border-[#C9A66B]/30 px-3.5 py-2.5 text-base sm:text-sm text-[#F3ECE0] placeholder:text-[#6F665D] focus:outline-none focus:border-[#C9A66B] focus:ring-1 focus:ring-[#C9A66B]"
                   />
                 </div>
 
@@ -232,10 +232,13 @@ export function TitleScreen({
                     type="text"
                     maxLength={8}
                     autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
                     placeholder="6-LETTER CODE"
                     value={joinCode}
                     onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
-                    className="w-full rounded-lg bg-[#0E0C10] border border-[#C9A66B]/30 px-3.5 py-2.5 font-mono tabular-nums tracking-[0.2em] uppercase text-sm text-[#F3ECE0] placeholder:text-[#6F665D] placeholder:tracking-normal focus:outline-none focus:border-[#C9A66B] focus:ring-1 focus:ring-[#C9A66B]"
+                    className="w-full rounded-lg bg-[#0E0C10] border border-[#C9A66B]/30 px-3.5 py-2.5 font-mono tabular-nums tracking-[0.2em] uppercase text-base sm:text-sm text-[#F3ECE0] placeholder:text-[#6F665D] placeholder:tracking-normal focus:outline-none focus:border-[#C9A66B] focus:ring-1 focus:ring-[#C9A66B]"
                   />
                 </div>
 

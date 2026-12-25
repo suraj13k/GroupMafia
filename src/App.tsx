@@ -33,9 +33,23 @@ function readInitialJoinCodeFromUrl(): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 }
 
+function clearJoinParamFromUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('join')) {
+      url.searchParams.delete('join');
+      const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function App() {
   const [sessionMode, setSessionMode] = useState<AppSessionMode>('title');
-  const [initialJoinCode] = useState<string>(() => readInitialJoinCodeFromUrl());
+  const [initialJoinCode, setInitialJoinCode] = useState<string>(() => readInitialJoinCodeFromUrl());
   const [titleError, setTitleError] = useState<string | null>(null);
   const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
   const [resumeBanner, setResumeBanner] = useState<string | null>(null);
@@ -139,10 +153,18 @@ export default function App() {
         onStatusChange: (status, msg) => {
           setClientStatus(status);
           setClientStatusMsg(msg || null);
-          if (status === 'rejected' || status === 'kicked') {
-            clearPlayerSession();
-            setTitleError(msg || 'Disconnected from room.');
+          if (status === 'rejected' || status === 'kicked' || status === 'room_closed') {
             cleanupControllers();
+            clearPlayerSession(true);
+            clearJoinParamFromUrl();
+            setInitialJoinCode('');
+            setShowLeaveConfirm(false);
+            setTitleError(
+              msg ||
+                (status === 'room_closed'
+                  ? 'The host closed the room.'
+                  : 'Disconnected from room.')
+            );
             setSessionMode('title');
           }
         },
@@ -220,9 +242,23 @@ export default function App() {
 
   const confirmAndLeaveToTitle = () => {
     setShowLeaveConfirm(false);
-    clearPlayerSession();
-    clearHostSession();
+
+    if (sessionMode === 'host' && hostControllerRef.current) {
+      // Broadcast ROOM_CLOSED to every connected player before tearing down PeerJS
+      const host = hostControllerRef.current;
+      hostControllerRef.current = null;
+      host.closeRoom('The host closed the room.');
+      // Clear saved host session AFTER closeRoom marks the host closing so nothing re-saves it
+      clearHostSession(true);
+    } else if (sessionMode === 'player') {
+      clientControllerRef.current?.destroy();
+      clientControllerRef.current = null;
+      clearPlayerSession(false);
+    }
+
     cleanupControllers();
+    clearJoinParamFromUrl();
+    setInitialJoinCode('');
     setSessionMode('title');
   };
 
@@ -438,18 +474,25 @@ export default function App() {
           <span>{clientStatusMsg || 'Connecting to speakeasy table...'}</span>
         </div>
 
-        <div className="mt-6 flex items-center gap-3">
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
-            onClick={() => clientControllerRef.current?.reconnectNow()}
-            className="px-4 py-2 rounded-lg bg-[#C9A66B] text-[#110E14] text-xs font-semibold hover:bg-[#DDBB80] cursor-pointer"
+            onClick={() => clientControllerRef.current?.reconnectNow(false)}
+            className="px-4 py-2.5 rounded-lg bg-[#C9A66B] text-[#110E14] text-xs font-semibold hover:bg-[#DDBB80] cursor-pointer whitespace-nowrap"
           >
-            Retry Now
+            Retry Direct
+          </button>
+          <button
+            type="button"
+            onClick={() => clientControllerRef.current?.reconnectNow(true)}
+            className="px-4 py-2.5 rounded-lg border border-[#C9A66B]/45 bg-[#231D27] text-[#F3ECE0] text-xs font-medium hover:bg-[#2F2735] cursor-pointer whitespace-nowrap"
+          >
+            Try Mobile Relay
           </button>
           <button
             type="button"
             onClick={confirmAndLeaveToTitle}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-white/15 text-xs text-[#D6CEC2] hover:bg-[#1E1922] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg border border-white/15 text-xs text-[#D6CEC2] hover:bg-[#1E1922] cursor-pointer whitespace-nowrap"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back</span>
