@@ -1,14 +1,12 @@
 import Peer, { DataConnection } from 'peerjs';
 import { ClientMessage, ClientStateSnapshot, HostMessage } from '../types/game';
 import { roomCodeToPeerId } from './gameEngine';
-
-const ICE_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
+import { PEER_JS_OPTIONS } from './iceConfig';
+import {
+  acquirePlayerIdForRoom,
+  releaseLiveClaim,
+  touchLiveClaim,
+} from './sessionStorage';
 
 export type ClientConnectionStatus =
   | 'connecting'
@@ -23,19 +21,6 @@ export interface ClientControllerCallbacks {
   onStatusChange: (status: ClientConnectionStatus, message?: string) => void;
 }
 
-function getOrCreatePlayerId(roomCode: string): string {
-  const key = `velvet_alibi_pid_${roomCode.toUpperCase()}`;
-  try {
-    const existing = localStorage.getItem(key);
-    if (existing) return existing;
-    const created = `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    localStorage.setItem(key, created);
-    return created;
-  } catch {
-    return `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  }
-}
-
 export class PeerClientController {
   private peer: Peer | null = null;
   private conn: DataConnection | null = null;
@@ -44,7 +29,12 @@ export class PeerClientController {
   private playerId: string;
   private callbacks: ClientControllerCallbacks;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private claimTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private dialTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private joinRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastHostActivityAt = 0;
+  private hasReceivedWelcome = false;
   private reconnectAttempts = 0;
   private terminalDisconnect = false;
   private destroyed = false;
@@ -52,17 +42,17 @@ export class PeerClientController {
   constructor(roomCode: string, playerName: string, callbacks: ClientControllerCallbacks) {
     this.roomCode = roomCode.trim().toUpperCase();
     this.playerName = playerName.trim().slice(0, 22) || 'Patron';
-    this.playerId = getOrCreatePlayerId(this.roomCode);
+    this.playerId = acquirePlayerIdForRoom(this.roomCode, this.playerName);
     this.callbacks = callbacks;
   }
 
   private handleNetworkWake = (): void => {
     if (this.destroyed || this.terminalDisconnect) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    if (!this.conn || !this.conn.open) {
+    const stale = this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 12000;
+    if (!this.conn || !this.conn.open || stale) {
       this.reconnectNow();
     } else {
-      // Immediately send a fresh ping so host marks us connected right away
       this.send({
         type: 'PING',
         playerId: this.playerId,
@@ -71,13 +61,30 @@ export class PeerClientController {
     }
   };
 
+  private handlePageHide = (): void => {
+    releaseLiveClaim(`pid_${this.playerId}`);
+    releaseLiveClaim('player_session');
+  };
+
   public connect(): void {
     this.destroyed = false;
     this.terminalDisconnect = false;
+    touchLiveClaim(`pid_${this.playerId}`);
+    touchLiveClaim('player_session');
+
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.handleNetworkWake);
+      window.addEventListener('pagehide', this.handlePageHide);
       document.addEventListener('visibilitychange', this.handleNetworkWake);
     }
+
+    this.claimTimer = setInterval(() => {
+      if (!this.destroyed) {
+        touchLiveClaim(`pid_${this.playerId}`);
+        touchLiveClaim('player_session');
+      }
+    }, 2000);
+
     this.callbacks.onStatusChange('connecting', `Dialing room ${this.roomCode}...`);
     this.openPeer();
   }
@@ -95,11 +102,20 @@ export class PeerClientController {
       this.peer = null;
     }
 
-    const peer = new Peer({
-      debug: 0,
-      config: ICE_CONFIG,
-    });
+    const peer = new Peer(PEER_JS_OPTIONS);
     this.peer = peer;
+
+    // Watchdog in case signaling server takes too long to return peer open
+    this.clearDialTimers();
+    this.dialTimeoutTimer = setTimeout(() => {
+      if (!this.destroyed && !this.terminalDisconnect && (!this.conn || !this.conn.open)) {
+        this.callbacks.onStatusChange(
+          'reconnecting',
+          'Connection timed out over network. Retrying P2P tunnel...'
+        );
+        this.scheduleReconnect();
+      }
+    }, 10000);
 
     peer.on('open', () => {
       if (this.destroyed || this.terminalDisconnect) return;
@@ -109,14 +125,16 @@ export class PeerClientController {
     peer.on('error', (err) => {
       if (this.destroyed || this.terminalDisconnect) return;
       if (err.type === 'peer-unavailable') {
-        if (this.reconnectAttempts === 0) {
-          this.callbacks.onStatusChange(
-            'error',
-            `Room ${this.roomCode} was not found. Check the code or ask the host to confirm the room is open.`
-          );
-          this.scheduleReconnect();
-          return;
-        }
+        this.callbacks.onStatusChange(
+          this.reconnectAttempts === 0 ? 'error' : 'reconnecting',
+          `Room ${this.roomCode} not reachable yet. Confirm the host screen is open—retrying...`
+        );
+        this.scheduleReconnect();
+        return;
+      }
+      // If DataChannel is already open and healthy, ignore minor signaling hiccups
+      if (this.conn && this.conn.open && Date.now() - this.lastHostActivityAt < 12000) {
+        return;
       }
       this.callbacks.onStatusChange('reconnecting', 'Connection interrupted. Retrying...');
       this.scheduleReconnect();
@@ -133,6 +151,10 @@ export class PeerClientController {
   private dialHost(): void {
     if (!this.peer || this.destroyed || this.terminalDisconnect) return;
 
+    this.clearDialTimers();
+    this.hasReceivedWelcome = false;
+    this.callbacks.onStatusChange('connecting', `Opening P2P channel to room ${this.roomCode}...`);
+
     const hostPeerId = roomCodeToPeerId(this.roomCode);
     const conn = this.peer.connect(hostPeerId, {
       reliable: true,
@@ -140,23 +162,54 @@ export class PeerClientController {
     });
     this.conn = conn;
 
-    conn.on('open', () => {
-      if (this.destroyed || this.terminalDisconnect) return;
-      this.reconnectAttempts = 0;
-      this.send({
-        type: 'JOIN',
-        playerId: this.playerId,
-        name: this.playerName,
+    // Watchdog if ICE negotiation stalls on strict mobile NAT / Wi-Fi
+    this.dialTimeoutTimer = setTimeout(() => {
+      if (!this.destroyed && !this.terminalDisconnect && (!conn.open || !this.hasReceivedWelcome)) {
+        this.callbacks.onStatusChange(
+          'reconnecting',
+          'P2P handshake took too long. Switching relay & retrying...'
+        );
+        this.scheduleReconnect();
+      }
+    }, 9500);
+
+    const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+    if (pc) {
+      pc.addEventListener('iceconnectionstatechange', () => {
+        if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
+        if (pc.iceConnectionState === 'failed') {
+          this.stopHeartbeat();
+          this.callbacks.onStatusChange('reconnecting', 'Network path dropped. Reconnecting...');
+          this.scheduleReconnect();
+        }
       });
+    }
+
+    conn.on('open', () => {
+      if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
+      this.reconnectAttempts = 0;
+      this.lastHostActivityAt = Date.now();
+      this.sendJoinHandshake();
       this.startHeartbeat();
+
+      // If initial STATE_SYNC doesn't arrive within 3.5s, re-send JOIN once
+      this.joinRetryTimer = setTimeout(() => {
+        if (!this.destroyed && this.conn === conn && conn.open && !this.hasReceivedWelcome) {
+          this.sendJoinHandshake();
+        }
+      }, 3500);
     });
 
     conn.on('data', (raw) => {
-      if (this.destroyed) return;
+      if (this.destroyed || this.conn !== conn) return;
       const msg = raw as HostMessage;
       if (!msg || typeof msg !== 'object' || !('type' in msg)) return;
 
+      this.lastHostActivityAt = Date.now();
+
       if (msg.type === 'STATE_SYNC') {
+        this.hasReceivedWelcome = true;
+        this.clearDialTimers();
         this.callbacks.onStatusChange('connected');
         this.callbacks.onStateSync(msg.snapshot);
       } else if (msg.type === 'JOIN_REJECTED') {
@@ -171,30 +224,51 @@ export class PeerClientController {
     });
 
     conn.on('close', () => {
-      if (this.destroyed || this.terminalDisconnect) return;
+      if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
       this.stopHeartbeat();
       this.callbacks.onStatusChange('reconnecting', 'Lost signal with host. Reconnecting...');
       this.scheduleReconnect();
     });
 
     conn.on('error', () => {
-      if (this.destroyed || this.terminalDisconnect) return;
+      if (this.destroyed || this.terminalDisconnect || this.conn !== conn) return;
       this.stopHeartbeat();
       this.callbacks.onStatusChange('reconnecting', 'Signal dropped. Reconnecting...');
       this.scheduleReconnect();
     });
   }
 
+  private sendJoinHandshake(): void {
+    this.send({
+      type: 'JOIN',
+      playerId: this.playerId,
+      name: this.playerName,
+    });
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
-      if (this.destroyed || !this.conn || !this.conn.open) return;
+      if (this.destroyed || this.terminalDisconnect) return;
+
+      if (!this.conn || !this.conn.open) {
+        this.scheduleReconnect();
+        return;
+      }
+
+      // Detect half-open WebRTC channels (common when mobile Safari/Chrome sleeps a tab)
+      if (this.lastHostActivityAt > 0 && Date.now() - this.lastHostActivityAt > 13000) {
+        this.callbacks.onStatusChange('reconnecting', 'Signal went quiet. Reconnecting...');
+        this.reconnectNow();
+        return;
+      }
+
       this.send({
         type: 'PING',
         playerId: this.playerId,
         sentAt: Date.now(),
       });
-    }, 5000);
+    }, 4000);
   }
 
   private stopHeartbeat(): void {
@@ -204,10 +278,22 @@ export class PeerClientController {
     }
   }
 
+  private clearDialTimers(): void {
+    if (this.dialTimeoutTimer) {
+      clearTimeout(this.dialTimeoutTimer);
+      this.dialTimeoutTimer = null;
+    }
+    if (this.joinRetryTimer) {
+      clearTimeout(this.joinRetryTimer);
+      this.joinRetryTimer = null;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.destroyed || this.terminalDisconnect || this.reconnectTimer) return;
+    this.clearDialTimers();
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(6000, 1800 + this.reconnectAttempts * 900);
+    const delayMs = Math.min(5500, 1400 + this.reconnectAttempts * 800);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.destroyed || this.terminalDisconnect) return;
@@ -217,6 +303,7 @@ export class PeerClientController {
 
   private stopTimers(): void {
     this.stopHeartbeat();
+    this.clearDialTimers();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -225,13 +312,15 @@ export class PeerClientController {
 
   private cleanupConnectionOnly(): void {
     this.stopHeartbeat();
+    this.clearDialTimers();
     if (this.conn) {
+      const oldConn = this.conn;
+      this.conn = null;
       try {
-        this.conn.close();
+        oldConn.close();
       } catch {
         // ignore
       }
-      this.conn = null;
     }
   }
 
@@ -276,9 +365,16 @@ export class PeerClientController {
   public destroy(): void {
     this.destroyed = true;
     this.stopTimers();
+    if (this.claimTimer) {
+      clearInterval(this.claimTimer);
+      this.claimTimer = null;
+    }
     this.cleanupConnectionOnly();
+    releaseLiveClaim(`pid_${this.playerId}`);
+    releaseLiveClaim('player_session');
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.handleNetworkWake);
+      window.removeEventListener('pagehide', this.handlePageHide);
       document.removeEventListener('visibilitychange', this.handleNetworkWake);
     }
     if (this.peer) {

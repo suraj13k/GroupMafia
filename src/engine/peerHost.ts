@@ -9,7 +9,13 @@ import {
   SpeedPreset,
 } from '../types/game';
 import { audioNarrator } from './audioNarrator';
-import { SavedHostSession, saveHostSession } from './sessionStorage';
+import { PEER_JS_OPTIONS } from './iceConfig';
+import {
+  SavedHostSession,
+  releaseLiveClaim,
+  saveHostSession,
+  touchLiveClaim,
+} from './sessionStorage';
 import {
   EngineTransitionEffect,
   advancePhaseManually,
@@ -36,14 +42,6 @@ import {
   upsertPlayer,
 } from './gameEngine';
 
-const ICE_CONFIG = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-  ],
-};
-
 export type HostConnectionStatus = 'initializing' | 'ready' | 'reconnecting' | 'error';
 
 export interface HostControllerCallbacks {
@@ -61,6 +59,7 @@ export class PeerHostController {
   private lastPingAt = new Map<string, number>();
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private claimTimer: ReturnType<typeof setInterval> | null = null;
   private retryOpenTimer: ReturnType<typeof setTimeout> | null = null;
   private callbacks: HostControllerCallbacks;
   private initRetries = 0;
@@ -106,7 +105,7 @@ export class PeerHostController {
 
   private handleNetworkWake = (): void => {
     if (this.destroyed || !this.peer) return;
-    if (document.visibilityState === 'hidden') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (this.peer.disconnected && !this.peer.destroyed) {
       try {
         this.peer.reconnect();
@@ -116,12 +115,23 @@ export class PeerHostController {
     }
   };
 
+  private handlePageHide = (): void => {
+    releaseLiveClaim('host_session');
+  };
+
   public init(): void {
     this.destroyed = false;
+    touchLiveClaim('host_session');
     if (typeof window !== 'undefined') {
       window.addEventListener('online', this.handleNetworkWake);
+      window.addEventListener('pagehide', this.handlePageHide);
       document.addEventListener('visibilitychange', this.handleNetworkWake);
     }
+    this.claimTimer = setInterval(() => {
+      if (!this.destroyed) {
+        touchLiveClaim('host_session');
+      }
+    }, 2000);
     this.openPeer();
   }
 
@@ -151,10 +161,7 @@ export class PeerHostController {
     const peerId = roomCodeToPeerId(this.state.roomCode);
     this.state.peerId = peerId;
 
-    const peer = new Peer(peerId, {
-      debug: 0,
-      config: ICE_CONFIG,
-    });
+    const peer = new Peer(peerId, PEER_JS_OPTIONS);
     this.peer = peer;
 
     peer.on('open', () => {
@@ -174,7 +181,9 @@ export class PeerHostController {
       if (this.destroyed) return;
       this.callbacks.onStatusChange('reconnecting', 'Reconnecting to PeerJS signaling server...');
       try {
-        peer.reconnect();
+        if (!peer.destroyed) {
+          peer.reconnect();
+        }
       } catch {
         // handled by error event
       }
@@ -183,13 +192,11 @@ export class PeerHostController {
     peer.on('error', (err) => {
       if (this.destroyed) return;
       if (err.type === 'unavailable-id') {
-        if (this.isRestoredSession && this.initRetries < 5) {
-          // After a quick browser refresh, PeerJS Cloud may hold the old socket for 1-4 seconds.
-          // Retry reclaiming the exact same room code so all 25 players auto-reattach!
+        if (this.isRestoredSession && this.initRetries < 6) {
           this.initRetries += 1;
           this.callbacks.onStatusChange(
             'reconnecting',
-            `Reclaiming room ${this.state.roomCode} (attempt ${this.initRetries}/5)...`
+            `Reclaiming room ${this.state.roomCode} (attempt ${this.initRetries}/6)...`
           );
           this.retryOpenTimer = setTimeout(() => {
             this.retryOpenTimer = null;
@@ -204,11 +211,37 @@ export class PeerHostController {
           return;
         }
       }
+      if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+        this.callbacks.onStatusChange('reconnecting', 'Signaling hiccup — reconnecting...');
+        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+          setTimeout(() => {
+            if (!this.destroyed && this.peer && !this.peer.destroyed && this.peer.disconnected) {
+              try {
+                this.peer.reconnect();
+              } catch {
+                // ignore
+              }
+            }
+          }, 2000);
+        }
+        return;
+      }
       this.callbacks.onStatusChange(
         'error',
         err.message || 'Unable to connect to the PeerJS cloud signaling server.'
       );
     });
+  }
+
+  private detachConnection(conn: DataConnection): void {
+    const playerId = this.connToPlayerId.get(conn);
+    if (!playerId) return;
+    this.connToPlayerId.delete(conn);
+    if (this.connections.get(playerId) === conn) {
+      this.connections.delete(playerId);
+      markPlayerDisconnected(this.state, playerId);
+      this.emitState();
+    }
   }
 
   private setupIncomingConnection(conn: DataConnection): void {
@@ -220,26 +253,22 @@ export class PeerHostController {
     });
 
     conn.on('close', () => {
-      const playerId = this.connToPlayerId.get(conn);
-      if (playerId) {
-        this.connToPlayerId.delete(conn);
-        if (this.connections.get(playerId) === conn) {
-          this.connections.delete(playerId);
-          markPlayerDisconnected(this.state, playerId);
-          this.emitState();
-        }
-      }
+      this.detachConnection(conn);
     });
 
     conn.on('error', () => {
-      const playerId = this.connToPlayerId.get(conn);
-      if (playerId && this.connections.get(playerId) === conn) {
-        this.connections.delete(playerId);
-        this.connToPlayerId.delete(conn);
-        markPlayerDisconnected(this.state, playerId);
-        this.emitState();
-      }
+      this.detachConnection(conn);
     });
+
+    // Monitor underlying WebRTC ICE state to detect abrupt mobile/NAT drops immediately
+    const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+    if (pc) {
+      pc.addEventListener('iceconnectionstatechange', () => {
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+          this.detachConnection(conn);
+        }
+      });
+    }
   }
 
   private sendToConnection(conn: DataConnection, payload: HostMessage): void {
@@ -249,6 +278,16 @@ export class PeerHostController {
       } catch {
         // ignore transient send failure
       }
+    } else {
+      conn.once('open', () => {
+        if (!this.destroyed && conn.open) {
+          try {
+            conn.send(payload);
+          } catch {
+            // ignore
+          }
+        }
+      });
     }
   }
 
@@ -294,6 +333,13 @@ export class PeerHostController {
     }
 
     this.lastPingAt.set(boundPlayerId, Date.now());
+
+    // If a player briefly timed out and started sending packets again, restore connected status
+    const record = this.state.players.find((p) => p.playerId === boundPlayerId);
+    if (record && !record.connected) {
+      record.connected = true;
+      this.emitState();
+    }
 
     switch (msg.type) {
       case 'PING':
@@ -344,6 +390,16 @@ export class PeerHostController {
 
     this.heartbeatTimer = setInterval(() => {
       if (this.destroyed) return;
+
+      // Ensure Host stays connected to PeerJS Cloud signaling server so new/reconnecting players can reach it
+      if (this.peer && this.peer.disconnected && !this.peer.destroyed) {
+        try {
+          this.peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+
       const now = Date.now();
       let changed = false;
       for (const player of this.state.players) {
@@ -382,18 +438,13 @@ export class PeerHostController {
   }
 
   private emitState(): void {
-    // Persist authoritative host state so accidental reload/close can resume seamlessly
     saveHostSession(this.hostPlayerId, this.state);
 
-    // 1. Broadcast filtered private snapshot to each connected remote peer
     for (const [playerId, conn] of this.connections.entries()) {
       const peerSnapshot = buildClientSnapshot(this.state, playerId);
       this.sendToConnection(conn, { type: 'STATE_SYNC', snapshot: peerSnapshot });
     }
 
-    // 2. Build Host's own UI snapshot:
-    //    - In Auto-Moderator Only mode -> viewerPlayerId is strictly null (spoiler-safe, cannot play)
-    //    - In Host & Play mode -> viewerPlayerId is hostPlayerId
     const viewerId =
       this.state.settings.hostMode === 'host-and-play' ? this.hostPlayerId : null;
     const hostSnapshot = buildClientSnapshot(this.state, viewerId);
@@ -540,12 +591,18 @@ export class PeerHostController {
   public destroy(): void {
     this.destroyed = true;
     this.stopLoops();
+    if (this.claimTimer) {
+      clearInterval(this.claimTimer);
+      this.claimTimer = null;
+    }
     if (this.retryOpenTimer) {
       clearTimeout(this.retryOpenTimer);
       this.retryOpenTimer = null;
     }
+    releaseLiveClaim('host_session');
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', this.handleNetworkWake);
+      window.removeEventListener('pagehide', this.handlePageHide);
       document.removeEventListener('visibilitychange', this.handleNetworkWake);
     }
     audioNarrator.stopSpeaking();
