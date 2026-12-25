@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Cinzel", Georgia, serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-velvet: #0E0C10;
+  --color-night: #08070B;
+  --color-mahogany: #1A161D;
+  --color-walnut: #241E28;
+  --color-ivory: #F3ECE0;
+  --color-brass: #C9A66B;
+  --color-brass-bright: #DDBB80;
+  --color-crimson: #B91C1C;
+  --color-emerald-save: #10B981;
+  --color-detective-gold: #D97706;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100dvh;
+    font-family: var(--font-sans);
+    background-color: #0E0C10;
+    color: #F3ECE0;
+    letter-spacing: 0.008em;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes subtleReveal {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-reveal {
+  animation: subtleReveal 190ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reveal,
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

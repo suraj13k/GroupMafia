@@ -1,0 +1,6 @@
+{
+  "name": "Velvet Alibi",
+  "description": "1920s Noir Speakeasy Mafia game powered by PeerJS for up to 25 players, with scannable QR joining and a voice-narrated Auto-Moderator stage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
